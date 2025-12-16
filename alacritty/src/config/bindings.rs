@@ -111,6 +111,14 @@ pub enum Action {
     #[config(skip)]
     Search(SearchAction),
 
+    /// Perform rename mode action.
+    #[config(skip)]
+    Rename(RenameAction),
+
+    /// Perform close confirmation action.
+    #[config(skip)]
+    CloseConfirm(CloseConfirmAction),
+
     /// Perform mouse binding exclusive action.
     #[config(skip)]
     Mouse(MouseAction),
@@ -223,6 +231,18 @@ pub enum Action {
     /// Create new window in a tab.
     CreateNewTab,
 
+    /// Close the current tab.
+    CloseTab,
+
+    /// Rename the current tab.
+    RenameTab,
+
+    /// Close all other tabs.
+    CloseOtherTabs,
+
+    /// Close tabs to the right of current.
+    CloseTabsToRight,
+
     /// Toggle fullscreen.
     ToggleFullscreen,
 
@@ -272,6 +292,18 @@ impl From<ViMotion> for Action {
 impl From<SearchAction> for Action {
     fn from(action: SearchAction) -> Self {
         Self::Search(action)
+    }
+}
+
+impl From<RenameAction> for Action {
+    fn from(action: RenameAction) -> Self {
+        Self::Rename(action)
+    }
+}
+
+impl From<CloseConfirmAction> for Action {
+    fn from(action: CloseConfirmAction) -> Self {
+        Self::CloseConfirm(action)
     }
 }
 
@@ -354,6 +386,26 @@ pub enum SearchAction {
     SearchHistoryPrevious,
     /// Go to the next regex in the search history.
     SearchHistoryNext,
+}
+
+/// Rename mode actions.
+#[derive(ConfigDeserialize, Debug, Copy, Clone, PartialEq, Eq)]
+pub enum RenameAction {
+    /// Confirm the rename.
+    RenameConfirm,
+    /// Cancel the rename.
+    RenameCancel,
+    /// Clear the rename input.
+    RenameClear,
+}
+
+/// Close confirmation actions.
+#[derive(ConfigDeserialize, Debug, Copy, Clone, PartialEq, Eq)]
+pub enum CloseConfirmAction {
+    /// Confirm closing the tab.
+    ConfirmClose,
+    /// Cancel closing the tab.
+    CancelClose,
 }
 
 /// Mouse binding specific actions.
@@ -525,6 +577,15 @@ pub fn default_key_bindings() -> Vec<KeyBinding> {
         ArrowDown,                          +BindingMode::SEARCH; SearchAction::SearchHistoryNext;
         Enter,                              +BindingMode::SEARCH, ~BindingMode::VI; SearchAction::SearchFocusNext;
         Enter, ModifiersState::SHIFT,       +BindingMode::SEARCH, ~BindingMode::VI; SearchAction::SearchFocusPrevious;
+        // Rename mode bindings.
+        Enter,                              +BindingMode::RENAME; RenameAction::RenameConfirm;
+        Escape,                             +BindingMode::RENAME; RenameAction::RenameCancel;
+        "c",      ModifiersState::CONTROL,  +BindingMode::RENAME; RenameAction::RenameCancel;
+        "u",      ModifiersState::CONTROL,  +BindingMode::RENAME; RenameAction::RenameClear;
+        // Close confirmation bindings.
+        "y",                                +BindingMode::CLOSE_CONFIRM; CloseConfirmAction::ConfirmClose;
+        "n",                                +BindingMode::CLOSE_CONFIRM; CloseConfirmAction::CancelClose;
+        Escape,                             +BindingMode::CLOSE_CONFIRM; CloseConfirmAction::CancelClose;
     );
 
     bindings.extend(platform_key_bindings());
@@ -549,6 +610,20 @@ fn common_keybindings() -> Vec<KeyBinding> {
         "-",    ModifiersState::CONTROL;                                                                 Action::DecreaseFontSize;
         "+" => KeyLocation::Numpad, ModifiersState::CONTROL;                                             Action::IncreaseFontSize;
         "-" => KeyLocation::Numpad, ModifiersState::CONTROL;                                             Action::DecreaseFontSize;
+        // Tab management (browser-like shortcuts).
+        "t",    ModifiersState::CONTROL;                                                                 Action::CreateNewTab;
+        "w",    ModifiersState::CONTROL;                                                                 Action::CloseTab;
+        Tab,    ModifiersState::CONTROL;                                                                 Action::SelectNextTab;
+        Tab,    ModifiersState::CONTROL | ModifiersState::SHIFT;                                         Action::SelectPreviousTab;
+        "1",    ModifiersState::CONTROL;                                                                 Action::SelectTab1;
+        "2",    ModifiersState::CONTROL;                                                                 Action::SelectTab2;
+        "3",    ModifiersState::CONTROL;                                                                 Action::SelectTab3;
+        "4",    ModifiersState::CONTROL;                                                                 Action::SelectTab4;
+        "5",    ModifiersState::CONTROL;                                                                 Action::SelectTab5;
+        "6",    ModifiersState::CONTROL;                                                                 Action::SelectTab6;
+        "7",    ModifiersState::CONTROL;                                                                 Action::SelectTab7;
+        "8",    ModifiersState::CONTROL;                                                                 Action::SelectTab8;
+        "9",    ModifiersState::CONTROL;                                                                 Action::SelectLastTab;
     )
 }
 
@@ -574,19 +649,10 @@ pub fn platform_key_bindings() -> Vec<KeyBinding> {
         Insert, ModifiersState::SHIFT, ~BindingMode::VI, ~BindingMode::SEARCH; Action::Esc("\x1b[2;2~".into());
         // Tabbing api.
         "t",    ModifiersState::SUPER;                                         Action::CreateNewTab;
-        "]",    ModifiersState::SUPER | ModifiersState::SHIFT;                 Action::SelectNextTab;
-        "[",    ModifiersState::SUPER | ModifiersState::SHIFT;                 Action::SelectPreviousTab;
-        Tab,    ModifiersState::SUPER;                                         Action::SelectNextTab;
-        Tab,    ModifiersState::SUPER | ModifiersState::SHIFT;                 Action::SelectPreviousTab;
-        "1",    ModifiersState::SUPER;                                         Action::SelectTab1;
-        "2",    ModifiersState::SUPER;                                         Action::SelectTab2;
-        "3",    ModifiersState::SUPER;                                         Action::SelectTab3;
-        "4",    ModifiersState::SUPER;                                         Action::SelectTab4;
-        "5",    ModifiersState::SUPER;                                         Action::SelectTab5;
-        "6",    ModifiersState::SUPER;                                         Action::SelectTab6;
-        "7",    ModifiersState::SUPER;                                         Action::SelectTab7;
-        "8",    ModifiersState::SUPER;                                         Action::SelectTab8;
-        "9",    ModifiersState::SUPER;                                         Action::SelectLastTab;
+        "w",    ModifiersState::SUPER | ModifiersState::SHIFT;                 Action::CloseTab;
+        "r",    ModifiersState::SUPER | ModifiersState::SHIFT;                 Action::RenameTab;
+        "1",    ModifiersState::SUPER;                                         Action::SelectPreviousTab;
+        "2",    ModifiersState::SUPER;                                         Action::SelectNextTab;
         "0",    ModifiersState::SUPER;                                         Action::ResetFontSize;
         "=",    ModifiersState::SUPER;                                         Action::IncreaseFontSize;
         "+",    ModifiersState::SUPER;                                         Action::IncreaseFontSize;
@@ -749,25 +815,29 @@ pub struct ModeWrapper {
 bitflags! {
     /// Modes available for key bindings.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    pub struct BindingMode: u8 {
-        const APP_CURSOR             = 0b0000_0001;
-        const APP_KEYPAD             = 0b0000_0010;
-        const ALT_SCREEN             = 0b0000_0100;
-        const VI                     = 0b0000_1000;
-        const SEARCH                 = 0b0001_0000;
-        const DISAMBIGUATE_ESC_CODES = 0b0010_0000;
-        const REPORT_ALL_KEYS_AS_ESC = 0b0100_0000;
+    pub struct BindingMode: u16 {
+        const APP_CURSOR             = 0b0000_0000_0001;
+        const APP_KEYPAD             = 0b0000_0000_0010;
+        const ALT_SCREEN             = 0b0000_0000_0100;
+        const VI                     = 0b0000_0000_1000;
+        const SEARCH                 = 0b0000_0001_0000;
+        const RENAME                 = 0b0000_0010_0000;
+        const CLOSE_CONFIRM          = 0b0000_0100_0000;
+        const DISAMBIGUATE_ESC_CODES = 0b0000_1000_0000;
+        const REPORT_ALL_KEYS_AS_ESC = 0b0001_0000_0000;
     }
 }
 
 impl BindingMode {
-    pub fn new(mode: &TermMode, search: bool) -> BindingMode {
+    pub fn new(mode: &TermMode, search: bool, rename: bool, close_confirm: bool) -> BindingMode {
         let mut binding_mode = BindingMode::empty();
         binding_mode.set(BindingMode::APP_CURSOR, mode.contains(TermMode::APP_CURSOR));
         binding_mode.set(BindingMode::APP_KEYPAD, mode.contains(TermMode::APP_KEYPAD));
         binding_mode.set(BindingMode::ALT_SCREEN, mode.contains(TermMode::ALT_SCREEN));
         binding_mode.set(BindingMode::VI, mode.contains(TermMode::VI));
         binding_mode.set(BindingMode::SEARCH, search);
+        binding_mode.set(BindingMode::RENAME, rename);
+        binding_mode.set(BindingMode::CLOSE_CONFIRM, close_confirm);
         binding_mode.set(
             BindingMode::DISAMBIGUATE_ESC_CODES,
             mode.contains(TermMode::DISAMBIGUATE_ESC_CODES),

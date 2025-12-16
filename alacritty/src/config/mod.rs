@@ -20,6 +20,8 @@ pub mod monitor;
 pub mod scrolling;
 pub mod selection;
 pub mod serde_utils;
+pub mod tab_bar;
+pub mod tab_persistence;
 pub mod terminal;
 pub mod ui_config;
 pub mod window;
@@ -31,7 +33,8 @@ use crate::cli::Options;
 #[cfg(test)]
 pub use crate::config::bindings::Binding;
 pub use crate::config::bindings::{
-    Action, BindingKey, BindingMode, KeyBinding, MouseAction, SearchAction, ViAction,
+    Action, BindingKey, BindingMode, CloseConfirmAction, KeyBinding, MouseAction, RenameAction,
+    SearchAction, ViAction,
 };
 pub use crate::config::ui_config::UiConfig;
 use crate::logging::LOG_TARGET_CONFIG;

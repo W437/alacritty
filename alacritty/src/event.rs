@@ -243,6 +243,17 @@ impl ApplicationHandler<Event> for Processor {
             }
         }
 
+        // Set up macOS tab menu after initial window is created.
+        #[cfg(target_os = "macos")]
+        {
+            use objc2::MainThreadMarker;
+            if let Some(mtm) = MainThreadMarker::new() {
+                // Store event proxy for menu actions to use.
+                crate::macos::menu::set_event_proxy(self.proxy.clone());
+                crate::macos::menu::setup_tab_menu(mtm);
+            }
+        }
+
         info!("Initialisation complete");
     }
 
@@ -286,6 +297,9 @@ impl ApplicationHandler<Event> for Processor {
         if self.config.debug.print_events {
             info!(target: LOG_TARGET_WINIT, "{event:?}");
         }
+
+        // Extract tab_id for proper event routing to specific tabs.
+        let tab_id = event.tab_id();
 
         // Handle events which don't mandate the WindowId.
         match (event.payload, event.window_id.as_ref()) {
@@ -343,8 +357,9 @@ impl ApplicationHandler<Event> for Processor {
             (EventType::ConfigReload(path), _) => {
                 // Clear config logs from message bar for all terminals.
                 for window_context in self.windows.values_mut() {
-                    if !window_context.message_buffer.is_empty() {
-                        window_context.message_buffer.remove_target(LOG_TARGET_CONFIG);
+                    let tab = window_context.active_tab_mut();
+                    if !tab.message_buffer.is_empty() {
+                        tab.message_buffer.remove_target(LOG_TARGET_CONFIG);
                         window_context.display.pending_update.dirty = true;
                     }
                 }
@@ -403,11 +418,83 @@ impl ApplicationHandler<Event> for Processor {
                     );
                 }
             },
+            // Tab management events (handle with or without window_id).
+            (EventType::CreateTab, window_id) => {
+                eprintln!("[DEBUG] Received CreateTab event, window_id={:?}", window_id);
+                // Use provided window_id or get the first window
+                let target_id = window_id.map(|&id| id).or_else(|| self.windows.keys().next().copied());
+                if let Some(id) = target_id {
+                    if let Some(window_context) = self.windows.get_mut(&id) {
+                        eprintln!("[DEBUG] Found window context, creating tab...");
+                        let proxy = self.proxy.clone();
+                        let options = crate::tab::TabOptions::new().with_activate(true);
+                        let _ = window_context.create_tab(proxy, options);
+                    }
+                }
+            },
+            (EventType::CloseTab, window_id) => {
+                let target_id = window_id.map(|&id| id).or_else(|| self.windows.keys().next().copied());
+                if let Some(id) = target_id {
+                    if let Some(window_context) = self.windows.get_mut(&id) {
+                        window_context.close_current_tab();
+                    }
+                }
+            },
+            (EventType::SelectNextTab, window_id) => {
+                let target_id = window_id.map(|&id| id).or_else(|| self.windows.keys().next().copied());
+                if let Some(id) = target_id {
+                    if let Some(window_context) = self.windows.get_mut(&id) {
+                        window_context.switch_to_next_tab();
+                    }
+                }
+            },
+            (EventType::SelectPreviousTab, window_id) => {
+                let target_id = window_id.map(|&id| id).or_else(|| self.windows.keys().next().copied());
+                if let Some(id) = target_id {
+                    if let Some(window_context) = self.windows.get_mut(&id) {
+                        window_context.switch_to_previous_tab();
+                    }
+                }
+            },
+            (EventType::SelectTabAtIndex(index), window_id) => {
+                let target_id = window_id.map(|&id| id).or_else(|| self.windows.keys().next().copied());
+                if let Some(id) = target_id {
+                    if let Some(window_context) = self.windows.get_mut(&id) {
+                        window_context.switch_to_tab_by_number(index);
+                    }
+                }
+            },
+            (EventType::SelectLastTab, window_id) => {
+                let target_id = window_id.map(|&id| id).or_else(|| self.windows.keys().next().copied());
+                if let Some(id) = target_id {
+                    if let Some(window_context) = self.windows.get_mut(&id) {
+                        window_context.switch_to_last_tab();
+                    }
+                }
+            },
+            (EventType::RenameTab, window_id) => {
+                let target_id = window_id.map(|&id| id).or_else(|| self.windows.keys().next().copied());
+                if let Some(id) = target_id {
+                    if let Some(window_context) = self.windows.get_mut(&id) {
+                        window_context.start_rename_mode();
+                    }
+                }
+            },
+            (EventType::CheckTabActivity(window_id, tab_id), _) => {
+                if let Some(window_context) = self.windows.get_mut(&window_id) {
+                    window_context.check_and_mark_activity(tab_id, &self.config);
+                }
+            },
             (EventType::Terminal(TerminalEvent::Wakeup), Some(window_id)) => {
                 if let Some(window_context) = self.windows.get_mut(window_id) {
                     window_context.dirty = true;
                     if window_context.display.window.has_frame {
                         window_context.display.window.request_redraw();
+                    }
+
+                    // Schedule debounced activity check for background tabs.
+                    if let Some(event_tab_id) = tab_id {
+                        window_context.schedule_activity_check(event_tab_id, &mut self.scheduler, &self.proxy);
                     }
                 }
             },
@@ -442,6 +529,26 @@ impl ApplicationHandler<Event> for Processor {
                     window_context.display.window.has_frame = true;
                     if window_context.dirty {
                         window_context.display.window.request_redraw();
+                    }
+                }
+            },
+            // Handle Title events with proper tab routing.
+            (EventType::Terminal(TerminalEvent::Title(title)), Some(window_id)) => {
+                if let Some(window_context) = self.windows.get_mut(window_id) {
+                    // Route title update to the specific tab based on tab_id.
+                    if let Some(event_tab_id) = tab_id {
+                        eprintln!("[DEBUG] Updating title for tab {:?}: {}", event_tab_id, title);
+                        window_context.update_tab_title_by_id(event_tab_id, title.clone());
+
+                        // Update window title only if from active tab.
+                        let active_tab_id = window_context.active_tab().id();
+                        if event_tab_id == active_tab_id {
+                            window_context.update_window_title();
+                        }
+                    } else {
+                        // Fallback: update active tab if no tab_id (shouldn't happen).
+                        window_context.update_active_tab_title(title.clone());
+                        window_context.update_window_title();
                     }
                 }
             },
@@ -519,13 +626,30 @@ pub struct Event {
     /// Limit event to a specific window.
     window_id: Option<WindowId>,
 
+    /// Target tab for this event (for proper routing of terminal events).
+    tab_id: Option<crate::tab::TabId>,
+
     /// Event payload.
     payload: EventType,
 }
 
 impl Event {
     pub fn new<I: Into<Option<WindowId>>>(payload: EventType, window_id: I) -> Self {
-        Self { window_id: window_id.into(), payload }
+        Self { window_id: window_id.into(), tab_id: None, payload }
+    }
+
+    /// Create a new event with a specific tab ID.
+    pub fn with_tab_id<I: Into<Option<WindowId>>>(
+        payload: EventType,
+        window_id: I,
+        tab_id: Option<crate::tab::TabId>,
+    ) -> Self {
+        Self { window_id: window_id.into(), tab_id, payload }
+    }
+
+    /// Get the tab ID for this event.
+    pub fn tab_id(&self) -> Option<crate::tab::TabId> {
+        self.tab_id
     }
 }
 
@@ -543,6 +667,14 @@ pub enum EventType {
     Message(Message),
     Scroll(Scroll),
     CreateWindow(WindowOptions),
+    CreateTab,
+    CloseTab,
+    SelectNextTab,
+    SelectPreviousTab,
+    SelectTabAtIndex(usize),
+    SelectLastTab,
+    RenameTab,
+    CheckTabActivity(WindowId, crate::tab::TabId),
     #[cfg(unix)]
     IpcConfig(IpcConfig),
     #[cfg(unix)]
@@ -673,6 +805,8 @@ pub struct ActionContext<'a, N, T> {
     pub scheduler: &'a mut Scheduler,
     pub search_state: &'a mut SearchState,
     pub inline_search_state: &'a mut InlineSearchState,
+    pub rename_input: &'a mut Option<String>,
+    pub close_confirmation_pending: &'a mut bool,
     pub dirty: &'a mut bool,
     pub occluded: &'a mut bool,
     pub preserve_title: bool,
@@ -680,6 +814,31 @@ pub struct ActionContext<'a, N, T> {
     pub master_fd: RawFd,
     #[cfg(not(windows))]
     pub shell_pid: u32,
+    // Tab action queue (workaround for event routing issues)
+    pub tab_action_queue: &'a mut Vec<TabAction>,
+    // Tab click regions for accurate click detection
+    pub tab_click_regions: &'a [(usize, usize)],
+    pub plus_button_region: &'a Option<(usize, usize)>,
+    // Scroll arrow regions
+    pub left_arrow_region: &'a Option<(usize, usize)>,
+    pub right_arrow_region: &'a Option<(usize, usize)>,
+}
+
+#[derive(Debug, Clone)]
+pub enum TabAction {
+    Create,
+    Close,
+    SelectNext,
+    SelectPrevious,
+    SelectIndex(usize),
+    SelectLast,
+    UpdateTitle(String),
+    ScrollLeft,
+    ScrollRight,
+    StartRename,
+    Rename(String),
+    CloseOtherTabs,
+    CloseTabsToRight,
 }
 
 impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionContext<'a, N, T> {
@@ -1186,6 +1345,113 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
         self.search_state.history_index.is_some()
     }
 
+    #[inline]
+    fn rename_active(&self) -> bool {
+        self.rename_input.is_some()
+    }
+
+    #[inline]
+    fn close_confirm_active(&self) -> bool {
+        *self.close_confirmation_pending
+    }
+
+    fn request_close_confirm(&mut self) {
+        use crate::message_bar::{Message, MessageType};
+
+        // Don't show confirmation for last tab - just show message.
+        // (Check happens in TabAction::Close handler via close_tab method)
+        eprintln!("[DEBUG] Close confirmation requested");
+        *self.close_confirmation_pending = true;
+        let message = Message::new(
+            "Close this tab? Press 'y' to confirm, 'n' or Esc to cancel".to_string(),
+            MessageType::Warning,
+        );
+        self.message_buffer.push(message);
+        *self.dirty = true;
+        eprintln!("[DEBUG] Close confirmation message shown, pending={}", self.close_confirmation_pending);
+    }
+
+    fn confirm_close_tab(&mut self) {
+        if *self.close_confirmation_pending {
+            *self.close_confirmation_pending = false;
+            self.message_buffer.pop();
+            self.tab_action_queue.push(TabAction::Close);
+            *self.dirty = true;
+        }
+    }
+
+    fn cancel_close_tab(&mut self) {
+        if *self.close_confirmation_pending {
+            *self.close_confirmation_pending = false;
+            self.message_buffer.pop();
+            *self.dirty = true;
+        }
+    }
+
+    fn rename_input(&mut self, c: char) {
+        use crate::message_bar::{Message, MessageType};
+
+        if let Some(input) = self.rename_input.as_mut() {
+            input.push(c);
+
+            // Update the message to show current input.
+            self.message_buffer.pop();
+            let message =
+                Message::new(format!("Rename tab: {}", input), MessageType::Warning);
+            self.message_buffer.push(message);
+
+            *self.dirty = true;
+        }
+    }
+
+    fn rename_confirm(&mut self) {
+        if let Some(new_name) = self.rename_input.take() {
+            if !new_name.is_empty() {
+                self.tab_action_queue.push(TabAction::Rename(new_name));
+            }
+            self.message_buffer.pop();
+            *self.dirty = true;
+        }
+    }
+
+    fn rename_cancel(&mut self) {
+        if self.rename_input.take().is_some() {
+            self.message_buffer.pop();
+            *self.dirty = true;
+        }
+    }
+
+    fn rename_clear(&mut self) {
+        use crate::message_bar::{Message, MessageType};
+
+        if let Some(input) = self.rename_input.as_mut() {
+            input.clear();
+
+            // Update the message to show empty input.
+            self.message_buffer.pop();
+            let message = Message::new("Rename tab: ".to_string(), MessageType::Warning);
+            self.message_buffer.push(message);
+
+            *self.dirty = true;
+        }
+    }
+
+    fn rename_pop_char(&mut self) {
+        use crate::message_bar::{Message, MessageType};
+
+        if let Some(input) = self.rename_input.as_mut() {
+            input.pop();
+
+            // Update the message to show current input.
+            self.message_buffer.pop();
+            let message =
+                Message::new(format!("Rename tab: {}", input), MessageType::Warning);
+            self.message_buffer.push(message);
+
+            *self.dirty = true;
+        }
+    }
+
     /// Handle keyboard typing start.
     ///
     /// This will temporarily disable some features like terminal cursor blinking or the mouse
@@ -1492,6 +1758,71 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
     fn scheduler_mut(&mut self) -> &mut Scheduler {
         self.scheduler
     }
+
+    fn create_new_tab(&mut self) {
+        eprintln!("[DEBUG] ActionContext::create_new_tab() - queuing action");
+        self.tab_action_queue.push(TabAction::Create);
+    }
+
+    fn close_current_tab(&mut self) {
+        self.tab_action_queue.push(TabAction::Close);
+    }
+
+    fn select_next_tab(&mut self) {
+        self.tab_action_queue.push(TabAction::SelectNext);
+    }
+
+    fn select_previous_tab(&mut self) {
+        self.tab_action_queue.push(TabAction::SelectPrevious);
+    }
+
+    fn select_tab_at_index(&mut self, index: usize) {
+        self.tab_action_queue.push(TabAction::SelectIndex(index));
+    }
+
+    fn select_last_tab(&mut self) {
+        self.tab_action_queue.push(TabAction::SelectLast);
+    }
+
+    fn tab_click_regions(&self) -> &[(usize, usize)] {
+        self.tab_click_regions
+    }
+
+    fn plus_button_region(&self) -> &Option<(usize, usize)> {
+        self.plus_button_region
+    }
+
+    fn left_arrow_region(&self) -> &Option<(usize, usize)> {
+        self.left_arrow_region
+    }
+
+    fn right_arrow_region(&self) -> &Option<(usize, usize)> {
+        self.right_arrow_region
+    }
+
+    fn scroll_tabs_left(&mut self) {
+        self.tab_action_queue.push(TabAction::ScrollLeft);
+    }
+
+    fn scroll_tabs_right(&mut self) {
+        self.tab_action_queue.push(TabAction::ScrollRight);
+    }
+
+    fn start_rename_tab(&mut self) {
+        self.tab_action_queue.push(TabAction::StartRename);
+    }
+
+    fn rename_current_tab(&mut self, name: String) {
+        self.tab_action_queue.push(TabAction::Rename(name));
+    }
+
+    fn close_other_tabs(&mut self) {
+        self.tab_action_queue.push(TabAction::CloseOtherTabs);
+    }
+
+    fn close_tabs_to_right(&mut self) {
+        self.tab_action_queue.push(TabAction::CloseTabsToRight);
+    }
 }
 
 impl<'a, N: Notify + 'a, T: EventListener> ActionContext<'a, N, T> {
@@ -1758,6 +2089,19 @@ impl TouchZoom {
     }
 }
 
+/// Check if a file path is an image based on extension.
+fn is_image_file(path: &std::path::Path) -> bool {
+    if let Some(ext) = path.extension() {
+        let ext_lower = ext.to_string_lossy().to_lowercase();
+        matches!(
+            ext_lower.as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "ico" | "tiff" | "tif" | "heic"
+        )
+    } else {
+        false
+    }
+}
+
 /// State of the mouse.
 #[derive(Debug)]
 pub struct Mouse {
@@ -1774,6 +2118,7 @@ pub struct Mouse {
     pub inside_text_area: bool,
     pub x: usize,
     pub y: usize,
+    pub last_clicked_tab: Option<usize>,
 }
 
 impl Default for Mouse {
@@ -1792,6 +2137,7 @@ impl Default for Mouse {
             accumulated_scroll: Default::default(),
             x: Default::default(),
             y: Default::default(),
+            last_clicked_tab: None,
         }
     }
 }
@@ -1861,6 +2207,17 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                 },
                 EventType::Terminal(event) => match event {
                     TerminalEvent::Title(title) => {
+                        eprintln!("[DEBUG] Received title update: {}", title);
+                        // WORKAROUND: Only update tab title for active tab
+                        // Background tab title events are ignored to prevent cross-contamination
+                        // Full fix requires tab_id in EventProxy for proper routing
+                        // For now, tabs keep their default names unless they're active when title updates
+
+                        // Only update if this is likely from the active tab
+                        // Since we're processing this tab's events, update its title
+                        self.ctx.tab_action_queue.push(TabAction::UpdateTitle(title.clone()));
+
+                        // Also update window title
                         if !self.ctx.preserve_title && self.ctx.config.window.dynamic_title {
                             self.ctx.window().set_title(title);
                         }
@@ -1928,11 +2285,25 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                 EventType::Message(_)
                 | EventType::ConfigReload(_)
                 | EventType::CreateWindow(_)
+                | EventType::CreateTab
+                | EventType::CloseTab
+                | EventType::SelectNextTab
+                | EventType::SelectPreviousTab
+                | EventType::SelectTabAtIndex(_)
+                | EventType::SelectLastTab
+                | EventType::RenameTab
+                | EventType::CheckTabActivity(_, _)
                 | EventType::Frame => (),
             },
             WinitEvent::WindowEvent { event, .. } => {
                 match event {
                     WindowEvent::CloseRequested => {
+                        // Don't close if we're waiting for close confirmation.
+                        if self.ctx.close_confirm_active() {
+                            eprintln!("[DEBUG] Ignoring CloseRequested - close confirmation pending");
+                            return;
+                        }
+
                         // User asked to close the window, so no need to hold it.
                         self.ctx.window().hold = false;
                         self.ctx.terminal.exit();
@@ -2000,8 +2371,17 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                         *self.ctx.occluded = occluded;
                     },
                     WindowEvent::DroppedFile(path) => {
-                        let path: String = path.to_string_lossy().into();
-                        self.ctx.paste(&(path + " "), true);
+                        let text = if self.ctx.config.general.paste_images_as_placeholders && is_image_file(&path) {
+                            // For images, show short placeholder instead of full path
+                            static IMAGE_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+                            let count = IMAGE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            format!("[Image {}] ", count)
+                        } else {
+                            // Default behavior: paste the full path
+                            let path_str: String = path.to_string_lossy().into();
+                            path_str + " "
+                        };
+                        self.ctx.paste(&text, true);
                     },
                     WindowEvent::CursorLeft { .. } => {
                         self.ctx.mouse.inside_text_area = false;
@@ -2068,21 +2448,27 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
 pub struct EventProxy {
     proxy: EventLoopProxy<Event>,
     window_id: WindowId,
+    tab_id: crate::tab::TabId,
 }
 
 impl EventProxy {
-    pub fn new(proxy: EventLoopProxy<Event>, window_id: WindowId) -> Self {
-        Self { proxy, window_id }
+    pub fn new(proxy: EventLoopProxy<Event>, window_id: WindowId, tab_id: crate::tab::TabId) -> Self {
+        Self { proxy, window_id, tab_id }
+    }
+
+    /// Get the tab ID associated with this proxy.
+    pub fn tab_id(&self) -> crate::tab::TabId {
+        self.tab_id
     }
 
     /// Send an event to the event loop.
     pub fn send_event(&self, event: EventType) {
-        let _ = self.proxy.send_event(Event::new(event, self.window_id));
+        let _ = self.proxy.send_event(Event::with_tab_id(event, self.window_id, Some(self.tab_id)));
     }
 }
 
 impl EventListener for EventProxy {
     fn send_event(&self, event: TerminalEvent) {
-        let _ = self.proxy.send_event(Event::new(event.into(), self.window_id));
+        let _ = self.proxy.send_event(Event::with_tab_id(event.into(), self.window_id, Some(self.tab_id)));
     }
 }

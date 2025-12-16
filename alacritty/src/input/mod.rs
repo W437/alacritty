@@ -38,7 +38,10 @@ use alacritty_terminal::vte::ansi::{ClearMode, Handler};
 use crate::clipboard::Clipboard;
 #[cfg(target_os = "macos")]
 use crate::config::window::Decorations;
-use crate::config::{Action, BindingMode, MouseAction, SearchAction, UiConfig, ViAction};
+use crate::config::{
+    Action, BindingMode, CloseConfirmAction, MouseAction, RenameAction, SearchAction, UiConfig,
+    ViAction,
+};
 use crate::display::hint::HintMatch;
 use crate::display::window::{ImeInhibitor, Window};
 use crate::display::{Display, SizeInfo};
@@ -123,6 +126,8 @@ pub trait ActionContext<T: EventListener> {
     fn advance_search_origin(&mut self, _direction: Direction) {}
     fn search_direction(&self) -> Direction;
     fn search_active(&self) -> bool;
+    fn rename_active(&self) -> bool;
+    fn close_confirm_active(&self) -> bool;
     fn on_typing_start(&mut self) {}
     fn toggle_vi_mode(&mut self) {}
     fn inline_search_state(&mut self) -> &mut InlineSearchState;
@@ -142,6 +147,32 @@ pub trait ActionContext<T: EventListener> {
         S: AsRef<OsStr>,
     {
     }
+
+    // Tab management methods.
+    fn create_new_tab(&mut self) {}
+    fn close_current_tab(&mut self) {}
+    fn select_next_tab(&mut self) {}
+    fn select_previous_tab(&mut self) {}
+    fn select_tab_at_index(&mut self, _index: usize) {}
+    fn select_last_tab(&mut self) {}
+    fn tab_click_regions(&self) -> &[(usize, usize)] { &[] }
+    fn plus_button_region(&self) -> &Option<(usize, usize)> { &None }
+    fn left_arrow_region(&self) -> &Option<(usize, usize)> { &None }
+    fn right_arrow_region(&self) -> &Option<(usize, usize)> { &None }
+    fn scroll_tabs_left(&mut self) {}
+    fn scroll_tabs_right(&mut self) {}
+    fn start_rename_tab(&mut self) {}
+    fn rename_current_tab(&mut self, _name: String) {}
+    fn close_other_tabs(&mut self) {}
+    fn close_tabs_to_right(&mut self) {}
+    fn rename_input(&mut self, _c: char) {}
+    fn rename_confirm(&mut self) {}
+    fn rename_cancel(&mut self) {}
+    fn rename_clear(&mut self) {}
+    fn rename_pop_char(&mut self) {}
+    fn request_close_confirm(&mut self) {}
+    fn confirm_close_tab(&mut self) {}
+    fn cancel_close_tab(&mut self) {}
 }
 
 impl Action {
@@ -315,6 +346,11 @@ impl<T: EventListener> Execute<T> for Action {
             Action::Search(SearchAction::SearchDeleteWord) => ctx.search_pop_word(),
             Action::Search(SearchAction::SearchHistoryPrevious) => ctx.search_history_previous(),
             Action::Search(SearchAction::SearchHistoryNext) => ctx.search_history_next(),
+            Action::Rename(RenameAction::RenameConfirm) => ctx.rename_confirm(),
+            Action::Rename(RenameAction::RenameCancel) => ctx.rename_cancel(),
+            Action::Rename(RenameAction::RenameClear) => ctx.rename_clear(),
+            Action::CloseConfirm(CloseConfirmAction::ConfirmClose) => ctx.confirm_close_tab(),
+            Action::CloseConfirm(CloseConfirmAction::CancelClose) => ctx.cancel_close_tab(),
             Action::Mouse(MouseAction::ExpandSelection) => ctx.expand_selection(),
             Action::SearchForward => ctx.start_search(Direction::Right),
             Action::SearchBackward => ctx.start_search(Direction::Left),
@@ -406,38 +442,30 @@ impl<T: EventListener> Execute<T> for Action {
             Action::SpawnNewInstance => ctx.spawn_new_instance(),
             #[cfg(target_os = "macos")]
             Action::CreateNewWindow => ctx.create_new_window(None),
-            #[cfg(target_os = "macos")]
+            // Tab actions are handled at WindowContext level, not here
             Action::CreateNewTab => {
-                // Tabs on macOS are not possible without decorations.
-                if ctx.config().window.decorations != Decorations::None {
-                    let tabbing_id = Some(ctx.window().tabbing_id());
-                    ctx.create_new_window(tabbing_id);
-                }
+                eprintln!("[DEBUG] Action::CreateNewTab triggered!");
+                ctx.create_new_tab();
             },
-            #[cfg(target_os = "macos")]
-            Action::SelectNextTab => ctx.window().select_next_tab(),
-            #[cfg(target_os = "macos")]
-            Action::SelectPreviousTab => ctx.window().select_previous_tab(),
-            #[cfg(target_os = "macos")]
-            Action::SelectTab1 => ctx.window().select_tab_at_index(0),
-            #[cfg(target_os = "macos")]
-            Action::SelectTab2 => ctx.window().select_tab_at_index(1),
-            #[cfg(target_os = "macos")]
-            Action::SelectTab3 => ctx.window().select_tab_at_index(2),
-            #[cfg(target_os = "macos")]
-            Action::SelectTab4 => ctx.window().select_tab_at_index(3),
-            #[cfg(target_os = "macos")]
-            Action::SelectTab5 => ctx.window().select_tab_at_index(4),
-            #[cfg(target_os = "macos")]
-            Action::SelectTab6 => ctx.window().select_tab_at_index(5),
-            #[cfg(target_os = "macos")]
-            Action::SelectTab7 => ctx.window().select_tab_at_index(6),
-            #[cfg(target_os = "macos")]
-            Action::SelectTab8 => ctx.window().select_tab_at_index(7),
-            #[cfg(target_os = "macos")]
-            Action::SelectTab9 => ctx.window().select_tab_at_index(8),
-            #[cfg(target_os = "macos")]
-            Action::SelectLastTab => ctx.window().select_last_tab(),
+            Action::CloseTab => ctx.request_close_confirm(),
+            Action::RenameTab => {
+                // Start rename mode - shows message with current name and instructions.
+                ctx.start_rename_tab();
+            },
+            Action::CloseOtherTabs => ctx.close_other_tabs(),
+            Action::CloseTabsToRight => ctx.close_tabs_to_right(),
+            Action::SelectNextTab => ctx.select_next_tab(),
+            Action::SelectPreviousTab => ctx.select_previous_tab(),
+            Action::SelectTab1 => ctx.select_tab_at_index(0),
+            Action::SelectTab2 => ctx.select_tab_at_index(1),
+            Action::SelectTab3 => ctx.select_tab_at_index(2),
+            Action::SelectTab4 => ctx.select_tab_at_index(3),
+            Action::SelectTab5 => ctx.select_tab_at_index(4),
+            Action::SelectTab6 => ctx.select_tab_at_index(5),
+            Action::SelectTab7 => ctx.select_tab_at_index(6),
+            Action::SelectTab8 => ctx.select_tab_at_index(7),
+            Action::SelectTab9 => ctx.select_tab_at_index(8),
+            Action::SelectLastTab => ctx.select_last_tab(),
             _ => (),
         }
     }
@@ -985,12 +1013,142 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
         self.ctx.window().set_mouse_cursor(mouse_state);
     }
 
+    /// Try to handle a click on the tab bar. Returns true if handled.
+    fn try_handle_tab_bar_click(&mut self) -> bool {
+        let size_info = self.ctx.size_info();
+        let mouse = self.ctx.mouse();
+        let display_offset = self.ctx.terminal().grid().display_offset();
+
+        // Calculate which line was clicked
+        let point = mouse.point(&size_info, display_offset);
+        let line = point.line;
+        let column = point.column;
+
+        // Check if click is on the tab bar line
+        let tab_bar_line = size_info.screen_lines() - 1;
+
+        if line.0 as usize != tab_bar_line {
+            return false; // Not on tab bar line
+        }
+
+        let col = column.0;
+        eprintln!("[DEBUG] Click on tab bar at column {}", col);
+
+        // Check left arrow first
+        if let Some((start, end)) = self.ctx.left_arrow_region() {
+            if col >= *start && col <= *end {
+                eprintln!("[DEBUG] Clicked left arrow");
+                self.ctx.scroll_tabs_left();
+                return true;
+            }
+        }
+
+        // Check right arrow
+        if let Some((start, end)) = self.ctx.right_arrow_region() {
+            if col >= *start && col <= *end {
+                eprintln!("[DEBUG] Clicked right arrow");
+                self.ctx.scroll_tabs_right();
+                return true;
+            }
+        }
+
+        // Check [+] button
+        if let Some((plus_start, plus_end)) = self.ctx.plus_button_region() {
+            if col >= *plus_start && col <= *plus_end {
+                eprintln!("[DEBUG] Clicked [+] button (exact region {}-{})", plus_start, plus_end);
+                self.ctx.create_new_tab();
+                return true;
+            }
+        }
+
+        // Check each tab's exact region (skip hidden tabs with (0,0) regions)
+        for (tab_idx, (start, end)) in self.ctx.tab_click_regions().iter().enumerate() {
+            if *start == 0 && *end == 0 {
+                continue; // Skip hidden tabs
+            }
+            if col >= *start && col <= *end {
+                // Check for double-click (within 500ms on same tab)
+                let now = Instant::now();
+                let mouse = self.ctx.mouse();
+                let is_double_click = mouse.last_clicked_tab == Some(tab_idx)
+                    && now.duration_since(mouse.last_click_timestamp).as_millis() < 500;
+
+                if is_double_click {
+                    eprintln!("[DEBUG] Double-clicked tab {} - starting rename", tab_idx);
+                    self.ctx.select_tab_at_index(tab_idx);
+                    self.ctx.start_rename_tab();
+                } else {
+                    eprintln!("[DEBUG] Clicked tab {} (exact region {}-{})", tab_idx, start, end);
+                    self.ctx.select_tab_at_index(tab_idx);
+
+                    // Update last click tracking for double-click detection
+                    let mouse = self.ctx.mouse_mut();
+                    mouse.last_clicked_tab = Some(tab_idx);
+                    mouse.last_click_timestamp = now;
+                }
+                return true;
+            }
+        }
+
+        eprintln!("[DEBUG] Click not in any tab region (col={})", col);
+        true
+    }
+
+    /// Handle middle-click on tab bar (close tab).
+    fn try_handle_tab_bar_middle_click(&mut self) -> bool {
+        let size_info = self.ctx.size_info();
+        let mouse = self.ctx.mouse();
+        let display_offset = self.ctx.terminal().grid().display_offset();
+
+        let point = mouse.point(&size_info, display_offset);
+        let tab_bar_line = size_info.screen_lines() - 1;
+
+        if point.line.0 as usize != tab_bar_line {
+            return false;
+        }
+
+        let col = point.column.0;
+
+        // Check which tab was middle-clicked
+        for (tab_idx, (start, end)) in self.ctx.tab_click_regions().iter().enumerate() {
+            if *start == 0 && *end == 0 {
+                continue;
+            }
+            if col >= *start && col <= *end {
+                eprintln!("[DEBUG] Middle-clicked tab {}", tab_idx);
+                // Select the tab first, then request close confirmation
+                self.ctx.select_tab_at_index(tab_idx);
+                self.ctx.request_close_confirm();
+                return true;
+            }
+        }
+
+        false
+    }
+
     pub fn mouse_input(&mut self, state: ElementState, button: MouseButton) {
         match button {
             MouseButton::Left => self.ctx.mouse_mut().left_button_state = state,
             MouseButton::Middle => self.ctx.mouse_mut().middle_button_state = state,
             MouseButton::Right => self.ctx.mouse_mut().right_button_state = state,
             _ => (),
+        }
+
+        // Check for tab bar clicks (on bottom line)
+        if self.ctx.config().tab_bar.enabled && state == ElementState::Pressed {
+            match button {
+                MouseButton::Left => {
+                    if self.try_handle_tab_bar_click() {
+                        return; // Tab bar handled the click
+                    }
+                },
+                MouseButton::Middle => {
+                    if self.try_handle_tab_bar_middle_click() {
+                        return; // Tab bar handled middle-click
+                    }
+                },
+                _ => {},
+            }
         }
 
         // Skip normal mouse events if the message bar has been clicked.
@@ -1037,7 +1195,12 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
     /// The provided mode, mods, and key must match what is allowed by a binding
     /// for its action to be executed.
     fn process_mouse_bindings(&mut self, button: MouseButton) {
-        let mode = BindingMode::new(self.ctx.terminal().mode(), self.ctx.search_active());
+        let mode = BindingMode::new(
+            self.ctx.terminal().mode(),
+            self.ctx.search_active(),
+            self.ctx.rename_active(),
+            self.ctx.close_confirm_active(),
+        );
         let mouse_mode = self.ctx.mouse_mode();
         let mods = self.ctx.modifiers().state();
         let mouse_bindings = self.ctx.config().mouse_bindings().to_owned();
@@ -1093,6 +1256,15 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
     fn cursor_state(&mut self) -> CursorIcon {
         let display_offset = self.ctx.terminal().grid().display_offset();
         let point = self.ctx.mouse().point(&self.ctx.size_info(), display_offset);
+
+        // Check if hovering over tab bar line - show pointer cursor
+        if self.ctx.config().tab_bar.enabled {
+            let tab_bar_line = self.ctx.size_info().screen_lines() - 1;
+            if point.line.0 as usize == tab_bar_line {
+                return CursorIcon::Pointer; // Hand/finger pointer
+            }
+        }
+
         let hyperlink = self.ctx.terminal().grid()[point].hyperlink();
 
         // Function to check if mouse is on top of a hint.

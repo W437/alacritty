@@ -61,6 +61,7 @@ pub mod color;
 pub mod content;
 pub mod cursor;
 pub mod hint;
+pub mod tab_bar;
 pub mod window;
 
 mod bell;
@@ -703,7 +704,11 @@ impl Display {
         let search_active = search_state.history_index.is_some();
         let message_bar_lines = message_buffer.message().map_or(0, |m| m.text(&new_size).len());
         let search_lines = usize::from(search_active);
-        new_size.reserve_lines(message_bar_lines + search_lines);
+
+        // Reserve bottom 1 line for tabs
+        let tab_bar_lines = if config.tab_bar.enabled { 1 } else { 0 };
+
+        new_size.reserve_lines(message_bar_lines + search_lines + tab_bar_lines);
 
         // Update resize increments.
         if config.window.resize_increments {
@@ -779,6 +784,7 @@ impl Display {
         message_buffer: &MessageBuffer,
         config: &UiConfig,
         search_state: &mut SearchState,
+        tab_bar_state: &mut crate::display::tab_bar::TabBarState,
     ) {
         // Collect renderable content before the terminal is dropped.
         let mut content = RenderableContent::new(config, self, &terminal, search_state);
@@ -836,6 +842,12 @@ impl Display {
         self.make_current();
 
         self.renderer.clear(background_color, config.window_opacity());
+
+        // Draw tab bar if enabled.
+        if config.tab_bar.should_show(tab_bar_state.tab_count()) {
+            self.draw_tab_bar(config, tab_bar_state);
+        }
+
         let mut lines = RenderLines::new();
 
         // Optimize loop hint comparator.
@@ -1374,6 +1386,255 @@ impl Display {
             let glyph_cache = &mut self.glyph_cache;
             self.renderer.draw_string(point, fg, bg, text.chars(), &self.size_info, glyph_cache);
         }
+    }
+
+    /// Draw the tab bar as text on the bottom terminal line.
+    #[inline(never)]
+    fn draw_tab_bar(
+        &mut self,
+        _config: &UiConfig,
+        tab_bar_state: &mut crate::display::tab_bar::TabBarState,
+    ) {
+        let num_cols = self.size_info.columns();
+        let num_tabs = tab_bar_state.tabs.len();
+        let tab_line = self.size_info.screen_lines();
+
+        eprintln!("[DEBUG] Drawing tab bar: {} tabs, {} columns", num_tabs, num_cols);
+
+        // Side padding for the tab bar.
+        let side_padding = 2; // 2 chars on each side
+        let padding_bg = Rgb::new(40, 40, 40); // Dark background for padding
+
+        let mut current_col = 0;
+        tab_bar_state.tab_click_regions.clear();
+        tab_bar_state.left_arrow_region = None;
+        tab_bar_state.right_arrow_region = None;
+
+        // Draw left padding.
+        self.renderer.draw_string(
+            Point::new(tab_line, Column(current_col)),
+            padding_bg,
+            padding_bg,
+            " ".repeat(side_padding).chars(),
+            &self.size_info,
+            &mut self.glyph_cache,
+        );
+        current_col += side_padding;
+
+        // Calculate total width needed for all tabs (without scrolling).
+        let max_title_len = 38;
+        let separator_width = 3; // " │ " separator between tabs
+        let mut tab_widths: Vec<usize> = Vec::with_capacity(num_tabs);
+        let mut total_width = 0;
+
+        for tab_info in &tab_bar_state.tabs {
+            let title_len = tab_info.title.chars().count().min(max_title_len);
+            // Each tab takes: "[title]" + separator " │ " (brackets + title + separator)
+            let tab_width = title_len + 2 + separator_width; // [, title, ], separator
+            tab_widths.push(tab_width);
+            total_width += tab_width;
+        }
+
+        // Add space for [+] button (3 chars) and side padding.
+        let plus_button_width = 3;
+        let total_padding = side_padding * 2;
+        let needs_scrolling = total_width + plus_button_width + total_padding > num_cols;
+
+        // Determine available width and whether we need arrows.
+        let arrow_width = 2; // "< " or " >"
+        let available_width = if needs_scrolling {
+            // Reserve space for both arrows, [+] button, and padding.
+            num_cols.saturating_sub(arrow_width * 2 + plus_button_width + total_padding)
+        } else {
+            num_cols.saturating_sub(plus_button_width + total_padding)
+        };
+
+        // Ensure scroll_offset is valid.
+        if tab_bar_state.scroll_offset >= num_tabs {
+            tab_bar_state.scroll_offset = num_tabs.saturating_sub(1);
+        }
+
+        // Draw left arrow if scrolled.
+        let show_left_arrow = needs_scrolling && tab_bar_state.scroll_offset > 0;
+        if show_left_arrow {
+            self.renderer.draw_string(
+                Point::new(tab_line, Column(current_col)),
+                Rgb::new(200, 200, 200),
+                Rgb::new(60, 60, 60),
+                "< ".chars(),
+                &self.size_info,
+                &mut self.glyph_cache,
+            );
+            tab_bar_state.left_arrow_region = Some((current_col, current_col + 1));
+            current_col += arrow_width;
+        } else if needs_scrolling {
+            // Draw placeholder for alignment.
+            self.renderer.draw_string(
+                Point::new(tab_line, Column(current_col)),
+                Rgb::new(60, 60, 60),
+                Rgb::new(40, 40, 40),
+                "  ".chars(),
+                &self.size_info,
+                &mut self.glyph_cache,
+            );
+            current_col += arrow_width;
+        }
+
+        let tabs_start_col = current_col;
+
+        // Draw visible tabs starting from scroll_offset.
+        let mut visible_tabs_end = tab_bar_state.scroll_offset;
+        let mut used_width = 0;
+
+        for (i, tab_info) in tab_bar_state.tabs.iter().enumerate() {
+            // Skip tabs before scroll_offset.
+            if i < tab_bar_state.scroll_offset {
+                tab_bar_state.tab_click_regions.push((0, 0)); // Placeholder for hidden tabs.
+                continue;
+            }
+
+            let is_active = i == tab_bar_state.active_index;
+
+            // Colors: white bg for active, gray for inactive, black text.
+            let fg = Rgb::new(0, 0, 0);
+            let bg = if is_active {
+                Rgb::new(255, 255, 255) // White
+            } else {
+                Rgb::new(80, 80, 80) // Gray
+            };
+
+            let title: String = if tab_info.title.chars().count() > max_title_len {
+                tab_info.title.chars().take(max_title_len - 1).collect::<String>() + "…"
+            } else {
+                tab_info.title.clone()
+            };
+
+            let tab_text = format!("[{}]", title);
+            let mut tab_width = tab_text.chars().count();
+
+            // Check if this tab fits (including separator).
+            if used_width + tab_width + separator_width > available_width {
+                // This tab doesn't fit, stop drawing tabs.
+                break;
+            }
+
+            let tab_start = current_col;
+
+            // Draw tab.
+            self.renderer.draw_string(
+                Point::new(tab_line, Column(current_col)),
+                fg,
+                bg,
+                tab_text.chars(),
+                &self.size_info,
+                &mut self.glyph_cache,
+            );
+            current_col += tab_width;
+            used_width += tab_width;
+
+            // Add activity indicator in ORANGE for background tabs.
+            if !is_active && tab_info.has_activity {
+                self.renderer.draw_string(
+                    Point::new(tab_line, Column(current_col)),
+                    Rgb::new(255, 140, 0), // Orange!
+                    bg,
+                    "!".chars(),
+                    &self.size_info,
+                    &mut self.glyph_cache,
+                );
+                current_col += 1;
+                used_width += 1;
+                tab_width += 1;
+            }
+
+            // Store click region for this tab (before adding separator).
+            tab_bar_state.tab_click_regions.push((tab_start, current_col - 1));
+
+            // Add visual separator between tabs (dark background).
+            let separator_bg = Rgb::new(30, 30, 30); // Dark separator
+            self.renderer.draw_string(
+                Point::new(tab_line, Column(current_col)),
+                Rgb::new(60, 60, 60),
+                separator_bg,
+                " │ ".chars(), // Vertical bar with spaces for clear separation
+                &self.size_info,
+                &mut self.glyph_cache,
+            );
+            current_col += 3;
+            used_width += 3;
+            visible_tabs_end = i + 1;
+        }
+
+        // Fill placeholders for tabs that didn't fit.
+        for _ in visible_tabs_end..num_tabs {
+            tab_bar_state.tab_click_regions.push((0, 0)); // Placeholder for hidden tabs.
+        }
+
+        // Draw right arrow if more tabs exist.
+        let show_right_arrow = needs_scrolling && visible_tabs_end < num_tabs;
+        if show_right_arrow {
+            self.renderer.draw_string(
+                Point::new(tab_line, Column(current_col)),
+                Rgb::new(200, 200, 200),
+                Rgb::new(60, 60, 60),
+                " >".chars(),
+                &self.size_info,
+                &mut self.glyph_cache,
+            );
+            tab_bar_state.right_arrow_region = Some((current_col, current_col + 1));
+            current_col += arrow_width;
+        } else if needs_scrolling {
+            // Draw placeholder for alignment.
+            self.renderer.draw_string(
+                Point::new(tab_line, Column(current_col)),
+                Rgb::new(60, 60, 60),
+                Rgb::new(40, 40, 40),
+                "  ".chars(),
+                &self.size_info,
+                &mut self.glyph_cache,
+            );
+            current_col += arrow_width;
+        }
+
+        // Draw [+] button.
+        let plus_text = "[+]";
+        if current_col + 3 <= num_cols {
+            let plus_start = current_col;
+            self.renderer.draw_string(
+                Point::new(tab_line, Column(current_col)),
+                Rgb::new(0, 0, 0),
+                Rgb::new(80, 80, 80),
+                plus_text.chars(),
+                &self.size_info,
+                &mut self.glyph_cache,
+            );
+            current_col += 3;
+
+            // Store [+] button region.
+            tab_bar_state.plus_button_region = Some((plus_start, current_col - 1));
+        }
+
+        // Fill remaining with dark background.
+        if current_col < num_cols {
+            let padding = " ".repeat(num_cols - current_col);
+            self.renderer.draw_string(
+                Point::new(tab_line, Column(current_col)),
+                Rgb::new(100, 100, 100),
+                Rgb::new(40, 40, 40),
+                padding.chars(),
+                &self.size_info,
+                &mut self.glyph_cache,
+            );
+        }
+
+        eprintln!(
+            "[DEBUG] Tab bar: scroll_offset={}, visible_tabs={}..{}, left_arrow={}, right_arrow={}",
+            tab_bar_state.scroll_offset,
+            tab_bar_state.scroll_offset,
+            visible_tabs_end,
+            show_left_arrow,
+            show_right_arrow
+        );
     }
 
     /// Highlight damaged rects.

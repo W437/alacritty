@@ -32,6 +32,7 @@ use crate::config::general::General;
 use crate::config::mouse::Mouse;
 use crate::config::scrolling::Scrolling;
 use crate::config::selection::Selection;
+use crate::config::tab_bar::TabBarConfig;
 use crate::config::terminal::Terminal;
 use crate::config::window::WindowConfig;
 
@@ -71,6 +72,9 @@ pub struct UiConfig {
 
     /// Bell configuration.
     pub bell: BellConfig,
+
+    /// Tab bar configuration.
+    pub tab_bar: TabBarConfig,
 
     /// RGB values for colors.
     pub colors: Colors,

@@ -27,6 +27,9 @@ pub struct General {
     /// Offer IPC through a unix socket.
     #[allow(unused)]
     pub ipc_socket: bool,
+
+    /// Show image files as placeholders when dropped into terminal.
+    pub paste_images_as_placeholders: bool,
 }
 
 impl Default for General {
@@ -36,6 +39,7 @@ impl Default for General {
             ipc_socket: true,
             working_directory: Default::default(),
             import: Default::default(),
+            paste_images_as_placeholders: true,
         }
     }
 }
